@@ -2425,10 +2425,13 @@ def train_wanvace(args):
         timestep_uniform_mix=args.wanvace_timestep_uniform_mix,
     )
 
+    print_vace_weight_stats(trainer.model)
+
     # Make sure LoRA modules injected inside wan.vace are on the expected
     # device, then keep trainable parameters as fp32 master weights. The forward
     # path can still use WanVace internal bf16/fp16 autocast.
     trainer.model.to(device)
+    trainer.model.gradient_checkpointing = True
     force_trainable_parameters_fp32(trainer.model)
 
     summarize_trainable(trainer.model)
@@ -2631,6 +2634,32 @@ def train_wanvace(args):
     return trainer
 
 
+def print_vace_weight_stats(model):
+    print("== VACE loaded weight stats ==")
+    names = [
+        "vace_patch_embedding",
+        "before_proj",
+        "after_proj",
+    ]
+
+    count = 0
+    zero_count = 0
+
+    for name, p in model.named_parameters():
+        if any(k in name for k in names):
+            with torch.no_grad():
+                mean = p.detach().float().abs().mean().item()
+                maxv = p.detach().float().abs().max().item()
+
+            print(f"{name:80s} shape={tuple(p.shape)} mean={mean:.8g} max={maxv:.8g}")
+
+            count += 1
+            if maxv == 0:
+                zero_count += 1
+
+    print(f"checked={count}, all-zero tensors={zero_count}")
+
+
 # Backward-compatible entry name. --train_unet now launches WanVace training.
 def train_unet(args):
     return train_wanvace(args)
@@ -2703,10 +2732,10 @@ def build_arg_parser():
     parser.add_argument("--train_unet", action="store_true", help="Backward-compatible alias: train WanVace instead of UNet.")
     parser.add_argument("--train_wanvace", action="store_true", help="Train WanVace dense one-step LoRA model.")
     parser.add_argument("--wanvace_module", type=str, default="wan.vace")
-    parser.add_argument("--wanvace_config_module", type=str, default="")
+    parser.add_argument("--wanvace_config_module", type=str, default="wan.configs.wan_t2v_1_3B")
     parser.add_argument("--wanvace_config_path", type=str, default="")
-    parser.add_argument("--wanvace_config_name", type=str, default="config")
-    parser.add_argument("--wanvace_checkpoint_dir", type=str, default="")
+    parser.add_argument("--wanvace_config_name", type=str, default="t2v_1_3B")
+    parser.add_argument("--wanvace_checkpoint_dir", type=str, default="./wan/checkpoints")
     parser.add_argument("--wanvace_device_id", type=int, default=0)
     parser.add_argument("--wanvace_num_frames", type=int, default=9)
     parser.add_argument("--wanvace_width", type=int, default=1024)
@@ -2714,7 +2743,7 @@ def build_arg_parser():
     parser.add_argument("--wanvace_lr", type=float, default=1e-4)
     parser.add_argument("--wanvace_weight_decay", type=float, default=1e-4)
     parser.add_argument("--resume_wanvace", type=str, default="")
-    parser.add_argument("--wanvace_save_dir", type=str, default="")
+    parser.add_argument("--wanvace_save_dir", type=str, default="./storage/zjh/checkpoints/wanvace_r2l2r")
     parser.add_argument("--wanvace_latent_loss_type", type=str, default="mse_v", choices=["mse_x0", "mse_v", "mse_x0_plus_v"])
     parser.add_argument("--wanvace_context_scale", type=float, default=1.0)
     parser.add_argument("--wanvace_one_step_shift", type=float, default=5.0)

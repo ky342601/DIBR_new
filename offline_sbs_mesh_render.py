@@ -298,7 +298,8 @@ def render_worker(
         if fps is None:
             fps = item.fps
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            writer = cv2.VideoWriter(output_path, fourcc, fps, (w * 2, h))
+            # Right-eye-only output: keep original resolution instead of SBS (w*2, h).
+            writer = cv2.VideoWriter(output_path, fourcc, fps, (w, h))
             if not writer.isOpened():
                 raise RuntimeError(f"Failed to open VideoWriter: {output_path}")
 
@@ -332,13 +333,12 @@ def render_worker(
         sync_cuda_if_needed()
         t3 = now_ms()
 
-        # 3. SBS 拼接 + 写入
-        sbs_rgb = np.concatenate([frame_rgb, right_rgb], axis=1)
-        sbs_bgr = cv2.cvtColor(sbs_rgb, cv2.COLOR_RGB2BGR)
+        # 3. 只写入渲染右目，不再拼接 SBS
+        right_bgr = cv2.cvtColor(right_rgb, cv2.COLOR_RGB2BGR)
 
         t4 = now_ms()
 
-        writer.write(sbs_bgr)
+        writer.write(right_bgr)
 
         t5 = now_ms()
 
@@ -1797,33 +1797,19 @@ def write_sbs_video_ffmpeg(
     preset: str = "slow",
 ):
     """
-    将左右目 RGB 帧拼成 SBS 视频，并用 ffmpeg 导出 H.264 mp4。
+    兼容旧函数名，但现在只保存渲染右目视频，不再输出 [left | right] SBS。
 
-    输出:
-        [left | right] 横向拼接视频
-
-    crf:
-        越小画质越高，文件越大。
-        18 通常接近 visually lossless。
-        可选 16~20。
+    left_frames_rgb 参数仅用于兼容旧调用和长度检查；实际写入的是 right_frames_rgb。
+    输出分辨率保持为右目原始分辨率，而不是 2W x H。
     """
     assert len(left_frames_rgb) == len(right_frames_rgb)
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        for i, (left, right) in enumerate(zip(left_frames_rgb, right_frames_rgb)):
-            if right.shape[:2] != left.shape[:2]:
-                right = cv2.resize(
-                    right,
-                    (left.shape[1], left.shape[0]),
-                    interpolation=cv2.INTER_CUBIC,
-                )
-
-            sbs = np.concatenate([left, right], axis=1)
+        for i, right in enumerate(right_frames_rgb):
             frame_path = os.path.join(tmpdir, f"frame_{i:06d}.png")
-
             # imageio 写 RGB，不用转 BGR
-            iio.imwrite(frame_path, sbs)
+            iio.imwrite(frame_path, right)
 
         cmd = [
             "ffmpeg",
@@ -1838,13 +1824,13 @@ def write_sbs_video_ffmpeg(
             output_path,
         ]
 
-        print("[FFmpeg]", " ".join(cmd))
+        print("[FFmpeg right-only]", " ".join(cmd))
         subprocess.run(cmd, check=True)
 
-    print("[SBS video saved]")
+    print("[Right-view video saved]")
     print(f"  path: {output_path}")
     print(f"  fps: {fps}")
-    print(f"  frames: {len(left_frames_rgb)}")
+    print(f"  frames: {len(right_frames_rgb)}")
 
 
 def write_rgb_video_ffmpeg(
@@ -1929,7 +1915,7 @@ def write_gray_mask_video_ffmpeg(
 
 
 # ============================================================
-# 13. 从深度序列渲染右目并导出 SBS
+# 13. 从深度序列渲染右目并导出右目视频
 # ============================================================
 
 def render_sbs_from_depths(
@@ -1962,7 +1948,7 @@ def render_sbs_from_depths(
         -> 518x518 mesh
         -> UV texture from original RGB
         -> render right eye
-        -> SBS export
+        -> right-view export
     """
     if isinstance(depths, torch.Tensor):
         depths_np = depths.detach().cpu().float().numpy()
@@ -1984,7 +1970,7 @@ def render_sbs_from_depths(
         cx = cx if cx is not None else cx0
         cy = cy if cy is not None else cy0
 
-    print("[Render SBS]")
+    print("[Render right view]")
     print(f"  frames: {num_frames}")
     print(f"  raw size: {raw_w}x{raw_h}")
     print(f"  depth size: {depths_np.shape[2]}x{depths_np.shape[1]}")
@@ -2101,6 +2087,7 @@ def render_sbs_from_depths(
         if (i + 1) % 10 == 0 or i == 0 or i == num_frames - 1:
             print(f"[Render] {i + 1}/{num_frames}")
 
+    # 兼容旧参数名 output_sbs_path / --save_sbs_video，实际只保存渲染右目。
     write_sbs_video_ffmpeg(
         left_frames_rgb=raw_frames_rgb,
         right_frames_rgb=right_frames,
@@ -2213,7 +2200,7 @@ def main():
         help="cv2.inpaint radius for disocclusion holes.",
     )
 
-        parser.add_argument(
+    parser.add_argument(
         "--save_m2svid_reprojected_video",
         type=str,
         default="",
@@ -2301,7 +2288,7 @@ def main():
             fp16=args.fp16,
         )
 
-    # 6. 可选：用 PyTorch3D 渲染右目并导出 SBS
+    # 6. 可选：用 PyTorch3D 渲染右目并只导出右目视频
     if args.save_sbs_video:
         raw_h, raw_w = raw_frames_rgb[0].shape[:2]
 

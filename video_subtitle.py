@@ -8,8 +8,13 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from pathlib import Path
 
-OUT_DIR = Path("./ocr_debug/video_subtitles")
-VIDEO_DIR = Path("./ocr_debug/video_subtitles")
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = None
+
+OUT_DIR = Path("./data_unet/metadata")
+VIDEO_DIR = Path("./data_unet/video_data")
 TEXT_LABELS = {"text", "paragraph_title"}
 PAD = 8
 FRAME_INTERVAL_SEC = 1.0
@@ -159,7 +164,15 @@ def subtitle_info(line_ocr, image, block):
     }
 
 
-def process_video_group(video_paths, gpu_id, interval, position_tolerance):
+def process_video_group(
+    video_paths,
+    gpu_id,
+    interval,
+    position_tolerance,
+    show_progress=False,
+    progress_position=0,
+    show_frame_progress=True,
+):
     if gpu_id is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
@@ -176,7 +189,19 @@ def process_video_group(video_paths, gpu_id, interval, position_tolerance):
     results = []
     with tempfile.TemporaryDirectory() as tmp_dir:
         frame_path = Path(tmp_dir) / "frame.jpg"
-        for video_path in video_paths:
+        video_iter = video_paths
+        if show_progress and tqdm is not None:
+            desc = f"GPU {gpu_id} Videos" if gpu_id is not None else "Videos"
+            video_iter = tqdm(
+                video_paths,
+                desc=desc,
+                unit="video",
+                position=progress_position,
+                leave=True,
+                dynamic_ncols=True,
+            )
+
+        for video_path in video_iter:
             video = Path(video_path)
             cap = cv2.VideoCapture(str(video))
             if not cap.isOpened():
@@ -196,7 +221,20 @@ def process_video_group(video_paths, gpu_id, interval, position_tolerance):
             has_text = False
             subtitle_order = 0
             step = max(1, int(round(fps * interval)))
-            for frame_index in range(0, frame_count, step):
+            frame_indices = range(0, frame_count, step)
+            frame_iter = frame_indices
+            if show_progress and show_frame_progress and tqdm is not None:
+                frame_iter = tqdm(
+                    frame_indices,
+                    total=len(frame_indices),
+                    desc=f"OCR {video.name}",
+                    unit="frame",
+                    leave=False,
+                    position=progress_position + 1,
+                    dynamic_ncols=True,
+                )
+
+            for frame_index in frame_iter:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
                 ok, frame = cap.read()
                 if not ok:
@@ -300,15 +338,35 @@ def main():
                     gpu,
                     args.interval,
                     position_tolerance,
+                    True,
+                    pos,
+                    False,
                 ): gpu
-                for gpu, group in groups
+                for pos, (gpu, group) in enumerate(groups)
             }
-            for future in as_completed(futures):
+            future_iter = as_completed(futures)
+            if tqdm is not None:
+                future_iter = tqdm(
+                    future_iter,
+                    total=len(futures),
+                    desc="GPU groups",
+                    unit="group",
+                    position=len(groups),
+                    leave=True,
+                    dynamic_ncols=True,
+                )
+            for future in future_iter:
                 folder_results.extend(future.result())
         video_order = {video.name: i for i, video in enumerate(videos)}
         folder_results.sort(key=lambda item: video_order.get(item["video"], len(video_order)))
     else:
-        folder_results = process_video_group([str(video) for video in videos], None, args.interval, position_tolerance)
+        folder_results = process_video_group(
+            [str(video) for video in videos],
+            None,
+            args.interval,
+            position_tolerance,
+            True,
+        )
 
     output_stem = video_dir.name or "videos"
     out_path = out_dir / f"{output_stem}_subtitles.json"
